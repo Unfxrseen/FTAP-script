@@ -1,0 +1,543 @@
+-- DimensionThrow v6: throw amp + unlimited line + grab assist + auto-struggle + grab-feed tornado
+local cfg = getgenv().DimensionThrow or {}
+getgenv().DimensionThrow = cfg
+
+if type(cfg._cleanup) == "function" then pcall(cfg._cleanup) end
+pcall(function() game:GetService("RunService"):UnbindFromRenderStep("DT_LineOverride") end)
+
+cfg.Enabled           = true   -- throw amplification
+cfg.InfiniteLine      = true   -- unlimited scroll grab line
+cfg.SafeGrab          = true   -- crosshair refuses anchored/NoDrag targets
+cfg.AntiGrab          = true   -- auto-struggle when someone grabs you
+cfg.GrabAssist        = false  -- grab the nearest player to your cursor
+cfg.Tornado           = false  -- released grabs join the tornado
+cfg.Power             = 2000
+cfg.Up                = 250
+cfg.ScrollStep        = 3
+cfg.MaxLine           = 100000
+cfg.AssistDistance    = 30     -- max 3D distance for grab assist
+cfg.AssistFOV         = 150    -- pixel radius around the crosshair
+cfg.TornadoRadius     = 50
+cfg.SpinSpeed         = 2
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local lp = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+local GrabEvents = ReplicatedStorage:WaitForChild("GrabEvents")
+local ExtendGrabLine = GrabEvents:WaitForChild("ExtendGrabLine")
+local CreateGrabLine = GrabEvents:WaitForChild("CreateGrabLine")
+local CharacterEvents = ReplicatedStorage:WaitForChild("CharacterEvents")
+local Struggle = CharacterEvents:WaitForChild("Struggle")
+local IsHeld = lp:WaitForChild("IsHeld")
+
+local conns = {}
+local grabModel, ourDistance = nil, 20
+local expectGrabUntil = 0
+local captured = {}
+local lastGrabbedPart = nil
+
+local function isOwnPart(part)
+    local model = part:FindFirstAncestorOfClass("Model")
+    return model ~= nil and Players:GetPlayerFromCharacter(model) == lp
+end
+
+local function isPlayerAssembly(part)
+    local root = part.AssemblyRootPart
+    if not root then return false end
+    local model = root:FindFirstAncestorOfClass("Model")
+    return model ~= nil and Players:GetPlayerFromCharacter(model) ~= nil
+end
+
+-- ============ tornado capture/release ============
+local function releaseParts()
+    for _, e in ipairs(captured) do
+        pcall(function() if e.part then e.part.CanCollide = e.canCollide end end)
+    end
+    table.clear(captured)
+end
+
+local function addAssemblyToTornado(part)
+    local root = part and part.AssemblyRootPart
+    if not root then return end
+    local model = part:FindFirstAncestorOfClass("Model")
+    local parts = {}
+    if model and model ~= workspace then
+        for _, p in ipairs(model:GetDescendants()) do
+            if p:IsA("BasePart") and not p.Anchored then table.insert(parts, p) end
+        end
+    end
+    if #parts == 0 then parts = { part } end
+    for _, p in ipairs(parts) do
+        if #captured >= 80 then break end
+        local exists = false
+        for _, e in ipairs(captured) do if e.part == p then exists = true break end end
+        if not captured_lookup then captured_lookup = {} end
+        if not captured_lookup[p] then
+            table.insert(captured, { part = p, canCollide = p.CanCollide })
+            captured_lookup[p] = true
+            p.CanCollide = false
+        end
+    end
+    print("[DimensionThrow] tornado now holds " .. #captured .. " parts")
+end
+
+local function releaseParts()
+    for _, e in ipairs(captured) do
+        pcall(function() if e.part then e.part.CanCollide = e.canCollide end end)
+    end
+    table.clear(captured)
+    captured_lookup = {}
+end
+
+local captured_lookup = {}
+
+-- ============ hooks ============
+local hookOk, hookErr = pcall(function()
+    -- grab raycast wrapper: Safe Grab filter + Grab Assist redirect
+    local rm = lp:WaitForChild("PlayerScripts"):WaitForChild("RaycastModule")
+    local okR, mod = pcall(require, rm)
+    if okR and type(mod) == "table" and type(mod.RaycastFromCam) == "function" then
+        local oldRay = mod.RaycastFromCam
+                mod.RaycastFromCam = function(plr, dist)
+            local hit, off = oldRay(plr, dist)
+            local c = getgenv().DimensionThrow
+            if hit and c.SafeGrab and hit.Instance:IsA("BasePart") then
+                local n = string.lower(hit.Instance.Name)
+                if hit.Instance.Anchored or string.find(n, "nodrag", 1, true) then
+                    hit, off = nil, nil
+                end
+            end
+            -- Grab Assist: redirect to the player closest to the cursor
+            if c.GrabAssist and not grabModel then
+                local hitPlr = hit and Players:GetPlayerFromCharacter(hit.Instance:FindFirstAncestorOfClass("Model") or {})
+                if not hitPlr then
+                    local char = lp.Character
+                    local vp = camera.ViewportSize
+                    local center = Vector2.new(vp.X / 2, vp.Y / 2)
+                    local best, bestPx
+                    for _, other in ipairs(Players:GetPlayers()) do
+                        if other ~= lp and other.Character then
+                            local hrp = other.Character:FindFirstChild("HumanoidRootPart")
+                            local hum = other.Character:FindFirstChildOfClass("Humanoid")
+                            if hrp and hum and hum.Health > 0 then
+                                local dist3D = (hrp.Position - camera.CFrame.Position).Magnitude
+                                if dist3D <= c.AssistDistance then
+                                    local sp, onScreen = camera:WorldToViewportPoint(hrp.Position)
+                                    if onScreen then
+                                        local px = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                                        if px <= c.AssistFOV and (not bestPx or px < bestPx) then
+                                            -- occlusion check: is the path to them clear?
+                                            local rp = RaycastParams.new()
+                                            rp.FilterType = Enum.RaycastFilterType.Exclude
+                                            rp.FilterDescendantsInstances = { char, other.Character }
+                                            local block = workspace:Raycast(camera.CFrame.Position, hrp.Position - camera.CFrame.Position, rp)
+                                            if not block then
+                                                best, bestPx = hrp, px
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    if best then
+                        local pos = best.Position
+                        return { Instance = best, Position = pos, Material = best.Material, Distance = dist3D or 0 },
+                            best.CFrame:ToObjectSpace(CFrame.new(pos))
+                    end
+                end
+            end
+            return hit, off
+        end
+        cfg._restoreRay = function() pcall(function() mod.RaycastFromCam = oldRay end) end
+    end
+
+    local oldNC
+    oldNC = hookmetamethod(game, "__namecall", function(self, ...)
+        local m = getnamecallmethod()
+        if m == "FireServer" and (self == ExtendGrabLine or self == CreateGrabLine) then
+            local c = getgenv().DimensionThrow
+            local n = select("#", ...)
+            local args = { ... }
+            if self == ExtendGrabLine and c.InfiniteLine and grabModel and type(args[1]) == "number" then
+                args[1] = ourDistance
+            elseif self == CreateGrabLine then
+                expectGrabUntil = os.clock() + 1
+            end
+            return oldNC(self, table.unpack(args, 1, n))
+        end
+        return oldNC(self, ...)
+    end)
+
+    local oldNI
+    oldNI = hookmetamethod(game, "__newindex", function(t, k, v)
+        if k == "Velocity" and typeof(t) == "Instance" and t:IsA("BasePart") and typeof(v) == "Vector3" then
+            local c = getgenv().DimensionThrow
+            local mag = v.Magnitude
+            if c.Enabled and mag >= 40 and mag <= 100 and not isOwnPart(t) then
+                local dir = mag > 0 and v.Unit or Vector3.new(0, 0, -1)
+                v = dir * c.Power + Vector3.new(0, c.Up, 0)
+            end
+        end
+        return oldNI(t, k, v)
+    end)
+
+    cfg._cleanup = function()
+        cfg.Enabled, cfg.InfiniteLine, cfg.Tornado = false, false, false
+        cfg.SafeGrab, cfg.AntiGrab, cfg.GrabAssist = false, false, false
+        if cfg._restoreRay then pcall(cfg._restoreRay) end
+        pcall(hookmetamethod, game, "__namecall", oldNC)
+        pcall(hookmetamethod, game, "__newindex", oldNI)
+        releaseParts()
+        for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+        pcall(function() RunService:UnbindFromRenderStep("DT_LineOverride") end)
+    end
+end)
+if not hookOk then warn("[DimensionThrow] hooks failed:", hookErr) return end
+
+-- ============ grab line tracking ============
+local function adoptGrabModel(c)
+    grabModel = c
+    ourDistance = 20
+    lastGrabbedPart = nil
+    c.Destroying:Connect(function()
+        grabModel = nil
+        -- released (not thrown): feed the tornado
+        task.delay(0.15, function()
+            local c2 = getgenv().DimensionThrow
+            if c2.Tornado and lastGrabbedPart and lastGrabbedPart.Parent
+                and lastGrabbedPart.AssemblyLinearVelocity.Magnitude < 60 then
+                addAssemblyToTornado(lastGrabbedPart)
+                print("[DimensionThrow] released object joined the tornado")
+            end
+            lastGrabbedPart = nil
+        end)
+    end)
+    c.AncestryChanged:Connect(function()
+        if not c:IsDescendantOf(workspace) then grabModel = nil end
+    end)
+    task.spawn(function()
+        local gp = c:WaitForChild("GrabPart", 2)
+        local weld = gp and gp:WaitForChild("WeldConstraint", 2)
+        if weld then
+            lastGrabbedPart = weld.Part1 or weld.Part0
+        end
+        local dp = c:WaitForChild("DragPart", 2)
+        local ap = dp and dp:FindFirstChildOfClass("AlignPosition")
+        if ap then pcall(function()
+            ap.MaxAppliedForce = 1e6
+            ap.Responsiveness = 200
+        end) end
+    end)
+end
+
+table.insert(conns, workspace.ChildAdded:Connect(function(c)
+    if c.Name ~= "GrabParts" then return end
+    task.spawn(function()
+        local owner
+        for _ = 1, 10 do
+            owner = c:FindFirstChild("Owner")
+            if owner then break end
+            task.wait(0.1)
+        end
+        if not owner then return end
+        local v = tostring(owner.Value)
+        if v == lp.Name or v == lp.DisplayName or v == tostring(lp.UserId)
+            or os.clock() < expectGrabUntil then
+            adoptGrabModel(c)
+        end
+    end)
+end))
+
+table.insert(conns, UserInputService.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseWheel and grabModel then
+        local c = getgenv().DimensionThrow
+        ourDistance = math.clamp(ourDistance + input.Position.Z * c.ScrollStep, 3, c.MaxLine)
+    end
+end))
+
+pcall(function()
+    RunService:UnbindFromRenderStep("DT_LineOverride")
+    RunService:BindToRenderStep("DT_LineOverride", Enum.RenderPriority.Last.Value + 1, function()
+        if not (grabModel and grabModel.Parent) then return end
+        local c = getgenv().DimensionThrow
+        if not c.InfiniteLine then return end
+        local dragPart = grabModel:FindFirstChild("DragPart")
+        local grabPart = grabModel:FindFirstChild("GrabPart")
+        local beamPart = grabModel:FindFirstChild("BeamPart")
+        if dragPart and grabPart then
+            dragPart.Position = camera.CFrame.Position + camera.CFrame.LookVector * ourDistance
+            if beamPart then
+                beamPart.CFrame = CFrame.lookAt(grabPart.Position, dragPart.Position, Vector3.new(0, 0, 1))
+                local beam = beamPart:FindFirstChild("GrabBeam")
+                if beam then beam.CurveSize1 = (grabPart.Position - dragPart.Position).Magnitude * 1.5 end
+            end
+        end
+    end)
+end)
+
+-- ============ anti-grab: auto-struggle when the server says we're held ============
+table.insert(conns, IsHeld.Changed:Connect(function(held)
+    local c = getgenv().DimensionThrow
+    if not (c.AntiGrab and held) then return end
+    print("[DimensionThrow] anti-grab: struggling")
+    task.spawn(function()
+        local deadline = os.clock() + 6
+        while os.clock() < deadline and IsHeld.Value do
+            pcall(function() Struggle:FireServer() end)
+            task.wait(0.05)
+        end
+    end)
+end))
+
+-- ============ tornado loop ============
+local t = 0
+table.insert(conns, RunService.Heartbeat:Connect(function(dt)
+    local c = getgenv().DimensionThrow
+    if not c.Tornado then return end
+    t += dt * c.SpinSpeed
+    local char = lp.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local n = math.max(#captured, 1)
+    for i, entry in ipairs(captured) do
+        local part = entry.part
+        if part.Parent and not part.Anchored then
+            local ang = t + (i / n) * math.pi * 2
+            local r = c.TornadoRadius * (0.35 + 0.65 * ((i % 5) / 4))
+            local h = hrp.Position.Y - 8 + ((i * 7) % 40)
+            local target = Vector3.new(hrp.Position.X + math.cos(ang) * r, h, hrp.Position.Z + math.sin(ang) * r)
+            local vel = (target - part.Position) * 6
+            if vel.Magnitude > 150 then vel = vel.Unit * 150 end
+            part.AssemblyLinearVelocity = vel
+        end
+    end
+end))
+
+-- ============ GUI ============
+local parent
+pcall(function() parent = gethui and gethui() end)
+if not parent then pcall(function() parent = game:GetService("CoreGui") end) end
+if not parent then parent = lp:WaitForChild("PlayerGui") end
+
+local old = parent:FindFirstChild("DimensionThrow_GUI")
+if old then old:Destroy() end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "DimensionThrow_GUI"
+gui.ResetOnSpawn = false
+gui.Parent = parent
+
+local main = Instance.new("Frame")
+main.Size = UDim2.new(0, 260, 0, 615)
+main.Position = UDim2.new(0, 40, 0, 40)
+main.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+main.BorderSizePixel = 0
+main.Parent = gui
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 8)
+
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 30)
+titleBar.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+titleBar.BorderSizePixel = 0
+titleBar.Parent = main
+Instance.new("UICorner", titleBar).CornerRadius = UDim.new(0, 8)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 1, 0)
+title.Position = UDim2.new(0, 10, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "Dimension Throw"
+title.TextColor3 = Color3.fromRGB(0, 170, 255)
+title.TextSize = 14
+title.Font = Enum.Font.GothamBold
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = titleBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 24, 0, 24)
+closeBtn.Position = UDim2.new(1, -28, 0, 3)
+closeBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.fromRGB(230, 230, 230)
+closeBtn.TextSize = 12
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.Parent = titleBar
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+do
+    local dragging, dragStart, startPos
+    titleBar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging, dragStart, startPos = true, input.Position, main.Position
+        end
+    end)
+    table.insert(conns, UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local delta = input.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end))
+    table.insert(conns, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end))
+end
+
+closeBtn.MouseButton1Click:Connect(function() gui.Enabled = false end)
+
+local function addSlider(y, label, min, max, default, onChanged)
+    local holder = Instance.new("Frame")
+    holder.Size = UDim2.new(1, -16, 0, 42)
+    holder.Position = UDim2.new(0, 8, 0, y)
+    holder.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+    holder.BorderSizePixel = 0
+    holder.Parent = main
+    Instance.new("UICorner", holder).CornerRadius = UDim.new(0, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.6, 0, 0, 16)
+    lbl.Position = UDim2.new(0, 8, 0, 4)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
+    lbl.TextSize = 12
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = holder
+
+    local val = Instance.new("TextLabel")
+    val.Size = UDim2.new(0.4, -8, 0, 16)
+    val.Position = UDim2.new(0.6, 0, 0, 4)
+    val.BackgroundTransparency = 1
+    val.Text = tostring(default)
+    val.TextColor3 = Color3.fromRGB(0, 170, 255)
+    val.TextSize = 12
+    val.Font = Enum.Font.GothamBold
+    val.TextXAlignment = Enum.TextXAlignment.Right
+    val.Parent = holder
+
+    local track = Instance.new("Frame")
+    track.Size = UDim2.new(1, -16, 0, 5)
+    track.Position = UDim2.new(0, 8, 0, 28)
+    track.BackgroundColor3 = Color3.fromRGB(50, 50, 62)
+    track.BorderSizePixel = 0
+    track.Parent = holder
+    Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new((default - min) / (max - min), 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(0, 170, 255)
+    fill.BorderSizePixel = 0
+    fill.Parent = track
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 12, 0, 12)
+    knob.Position = UDim2.new((default - min) / (max - min), -6, 0.5, -6)
+    knob.BackgroundColor3 = Color3.fromRGB(240, 240, 245)
+    knob.BorderSizePixel = 0
+    knob.Parent = track
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+    local dragging = false
+    local function setFromX(x)
+        local rel = math.clamp((x - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+        local v = math.floor(min + (max - min) * rel + 0.5)
+        fill.Size = UDim2.new(rel, 0, 1, 0)
+        knob.Position = UDim2.new(rel, -6, 0.5, -6)
+        val.Text = tostring(v)
+        onChanged(v)
+    end
+    track.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+            setFromX(input.Position.X)
+        end
+    end)
+    table.insert(conns, UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            setFromX(input.Position.X)
+        end
+    end))
+    table.insert(conns, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end))
+end
+
+local function addToggle(y, label, key)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -16, 0, 30)
+    btn.Position = UDim2.new(0, 8, 0, y)
+    btn.BackgroundColor3 = Color3.fromRGB(30, 30, 40)
+    btn.BorderSizePixel = 0
+    btn.Text = ""
+    btn.Parent = main
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -16, 1, 0)
+    lbl.Position = UDim2.new(0, 8, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = label
+    lbl.TextColor3 = Color3.fromRGB(200, 200, 210)
+    lbl.TextSize = 12
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = btn
+
+    local state = Instance.new("TextLabel")
+    state.Size = UDim2.new(0, 50, 1, 0)
+    state.Position = UDim2.new(1, -58, 0, 0)
+    state.BackgroundTransparency = 1
+    state.TextSize = 12
+    state.Font = Enum.Font.GothamBold
+    state.TextXAlignment = Enum.TextXAlignment.Right
+    state.Parent = btn
+
+    local function refresh()
+        local on = getgenv().DimensionThrow[key]
+        state.Text = on and "ON" or "OFF"
+        state.TextColor3 = on and Color3.fromRGB(80, 220, 120) or Color3.fromRGB(230, 90, 90)
+    end
+    btn.MouseButton1Click:Connect(function()
+        local c = getgenv().DimensionThrow
+        c[key] = not c[key]
+        if key == "Tornado" and not c.Tornado then releaseParts() end
+        refresh()
+    end)
+    refresh()
+end
+
+addSlider(40,  "Throw Power", 100, 5000, cfg.Power, function(v) cfg.Power = v end)
+addSlider(90,  "Up Boost", 0, 1000, cfg.Up, function(v) cfg.Up = v end)
+addSlider(140, "Line Scroll Step", 1, 20, cfg.ScrollStep, function(v) cfg.ScrollStep = v end)
+addSlider(140 + 50, "Tornado Radius", 10, 150, cfg.TornadoRadius, function(v) cfg.TornadoRadius = v end)
+addSlider(240, "Tornado Spin Speed", 1, 10, cfg.SpinSpeed, function(v) cfg.SpinSpeed = v end)
+addSlider(290, "Assist Distance", 5, 100, cfg.AssistDistance, function(v) cfg.AssistDistance = v end)
+addSlider(290 + 50, "Assist FOV (pixels)", 20, 500, cfg.AssistFOV, function(v) cfg.AssistFOV = v end)
+addToggle(390, "Throw Amplification", "Enabled")
+addToggle(390 + 37, "Unlimited Grab Line", "InfiniteLine")
+addToggle(464, "Anti-Grab (auto-struggle)", "AntiGrab")
+addToggle(464 + 37, "Grab Assist (nearest to cursor)", "GrabAssist")
+addToggle(538, "Object Tornado (grab & release)", "Tornado")
+
+local hint = Instance.new("TextLabel")
+hint.Size = UDim2.new(1, -16, 0, 36)
+hint.Position = UDim2.new(0, 8, 1, -42)
+hint.BackgroundTransparency = 1
+hint.Text = "RightShift: hide | RMB: throw | scroll: extend line\nTornado: grab objects and release them into it"
+hint.TextColor3 = Color3.fromRGB(120, 120, 135)
+hint.TextSize = 11
+hint.Font = Enum.Font.Gotham
+hint.Parent = main
+
+table.insert(conns, UserInputService.InputBegan:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        gui.Enabled = not gui.Enabled
+    end
+end))
+
+print("[DimensionThrow v6] loaded — grab assist + auto-struggle + grab-feed tornado")
