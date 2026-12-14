@@ -1,24 +1,25 @@
--- DimensionThrow v6: throw amp + unlimited line + grab assist + auto-struggle + grab-feed tornado
+-- DimensionThrow v6.1: throw amp + unlimited line + grab assist + auto-struggle + grab-feed tornado (cap 1000)
 local cfg = getgenv().DimensionThrow or {}
 getgenv().DimensionThrow = cfg
 
 if type(cfg._cleanup) == "function" then pcall(cfg._cleanup) end
 pcall(function() game:GetService("RunService"):UnbindFromRenderStep("DT_LineOverride") end)
 
-cfg.Enabled           = true   -- throw amplification
-cfg.InfiniteLine      = true   -- unlimited scroll grab line
-cfg.SafeGrab          = true   -- crosshair refuses anchored/NoDrag targets
-cfg.AntiGrab          = true   -- auto-struggle when someone grabs you
-cfg.GrabAssist        = false  -- grab the nearest player to your cursor
-cfg.Tornado           = false  -- released grabs join the tornado
+cfg.Enabled           = true
+cfg.InfiniteLine      = true
+cfg.SafeGrab          = true
+cfg.AntiGrab          = true
+cfg.GrabAssist        = false
+cfg.Tornado           = false
 cfg.Power             = 2000
 cfg.Up                = 250
 cfg.ScrollStep        = 3
 cfg.MaxLine           = 100000
-cfg.AssistDistance    = 30     -- max 3D distance for grab assist
-cfg.AssistFOV         = 150    -- pixel radius around the crosshair
+cfg.AssistDistance    = 30
+cfg.AssistFOV         = 150
 cfg.TornadoRadius     = 50
 cfg.SpinSpeed         = 2
+cfg.TornadoMaxParts   = 1000
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -37,18 +38,12 @@ local conns = {}
 local grabModel, ourDistance = nil, 20
 local expectGrabUntil = 0
 local captured = {}
+local captured_lookup = {}
 local lastGrabbedPart = nil
 
 local function isOwnPart(part)
     local model = part:FindFirstAncestorOfClass("Model")
     return model ~= nil and Players:GetPlayerFromCharacter(model) == lp
-end
-
-local function isPlayerAssembly(part)
-    local root = part.AssemblyRootPart
-    if not root then return false end
-    local model = root:FindFirstAncestorOfClass("Model")
-    return model ~= nil and Players:GetPlayerFromCharacter(model) ~= nil
 end
 
 -- ============ tornado capture/release ============
@@ -57,6 +52,7 @@ local function releaseParts()
         pcall(function() if e.part then e.part.CanCollide = e.canCollide end end)
     end
     table.clear(captured)
+    table.clear(captured_lookup)
 end
 
 local function addAssemblyToTornado(part)
@@ -70,11 +66,9 @@ local function addAssemblyToTornado(part)
         end
     end
     if #parts == 0 then parts = { part } end
+    local maxN = getgenv().DimensionThrow.TornadoMaxParts
     for _, p in ipairs(parts) do
-        if #captured >= 80 then break end
-        local exists = false
-        for _, e in ipairs(captured) do if e.part == p then exists = true break end end
-        if not captured_lookup then captured_lookup = {} end
+        if #captured >= maxN then break end
         if not captured_lookup[p] then
             table.insert(captured, { part = p, canCollide = p.CanCollide })
             captured_lookup[p] = true
@@ -84,24 +78,13 @@ local function addAssemblyToTornado(part)
     print("[DimensionThrow] tornado now holds " .. #captured .. " parts")
 end
 
-local function releaseParts()
-    for _, e in ipairs(captured) do
-        pcall(function() if e.part then e.part.CanCollide = e.canCollide end end)
-    end
-    table.clear(captured)
-    captured_lookup = {}
-end
-
-local captured_lookup = {}
-
 -- ============ hooks ============
 local hookOk, hookErr = pcall(function()
-    -- grab raycast wrapper: Safe Grab filter + Grab Assist redirect
     local rm = lp:WaitForChild("PlayerScripts"):WaitForChild("RaycastModule")
     local okR, mod = pcall(require, rm)
     if okR and type(mod) == "table" and type(mod.RaycastFromCam) == "function" then
         local oldRay = mod.RaycastFromCam
-                mod.RaycastFromCam = function(plr, dist)
+        mod.RaycastFromCam = function(plr, dist)
             local hit, off = oldRay(plr, dist)
             local c = getgenv().DimensionThrow
             if hit and c.SafeGrab and hit.Instance:IsA("BasePart") then
@@ -110,43 +93,47 @@ local hookOk, hookErr = pcall(function()
                     hit, off = nil, nil
                 end
             end
-            -- Grab Assist: redirect to the player closest to the cursor
             if c.GrabAssist and not grabModel then
-                local hitPlr = hit and Players:GetPlayerFromCharacter(hit.Instance:FindFirstAncestorOfClass("Model") or {})
+                local hitPlr = nil
+                if hit then
+                    local m = hit.Instance:FindFirstAncestorOfClass("Model")
+                    hitPlr = m and Players:GetPlayerFromCharacter(m)
+                end
                 if not hitPlr then
                     local char = lp.Character
-                    local vp = camera.ViewportSize
-                    local center = Vector2.new(vp.X / 2, vp.Y / 2)
-                    local best, bestPx
-                    for _, other in ipairs(Players:GetPlayers()) do
-                        if other ~= lp and other.Character then
-                            local hrp = other.Character:FindFirstChild("HumanoidRootPart")
-                            local hum = other.Character:FindFirstChildOfClass("Humanoid")
-                            if hrp and hum and hum.Health > 0 then
-                                local dist3D = (hrp.Position - camera.CFrame.Position).Magnitude
-                                if dist3D <= c.AssistDistance then
-                                    local sp, onScreen = camera:WorldToViewportPoint(hrp.Position)
-                                    if onScreen then
-                                        local px = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-                                        if px <= c.AssistFOV and (not bestPx or px < bestPx) then
-                                            -- occlusion check: is the path to them clear?
-                                            local rp = RaycastParams.new()
-                                            rp.FilterType = Enum.RaycastFilterType.Exclude
-                                            rp.FilterDescendantsInstances = { char, other.Character }
-                                            local block = workspace:Raycast(camera.CFrame.Position, hrp.Position - camera.CFrame.Position, rp)
-                                            if not block then
-                                                best, bestPx = hrp, px
+                    if char then
+                        local vp = camera.ViewportSize
+                        local center = Vector2.new(vp.X / 2, vp.Y / 2)
+                        local best, bestPx, bestDist
+                        for _, other in ipairs(Players:GetPlayers()) do
+                            if other ~= lp and other.Character then
+                                local hrp = other.Character:FindFirstChild("HumanoidRootPart")
+                                local hum = other.Character:FindFirstChildOfClass("Humanoid")
+                                if hrp and hum and hum.Health > 0 then
+                                    local dist3D = (hrp.Position - camera.CFrame.Position).Magnitude
+                                    if dist3D <= c.AssistDistance then
+                                        local sp, onScreen = camera:WorldToViewportPoint(hrp.Position)
+                                        if onScreen then
+                                            local px = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                                            if px <= c.AssistFOV and (not bestPx or px < bestPx) then
+                                                local rp = RaycastParams.new()
+                                                rp.FilterType = Enum.RaycastFilterType.Exclude
+                                                rp.FilterDescendantsInstances = { char, other.Character }
+                                                local block = workspace:Raycast(camera.CFrame.Position, hrp.Position - camera.CFrame.Position, rp)
+                                                if not block then
+                                                    best, bestPx, bestDist = hrp, px, dist3D
+                                                end
                                             end
                                         end
                                     end
                                 end
                             end
                         end
-                    end
-                    if best then
-                        local pos = best.Position
-                        return { Instance = best, Position = pos, Material = best.Material, Distance = dist3D or 0 },
-                            best.CFrame:ToObjectSpace(CFrame.new(pos))
+                        if best then
+                            local pos = best.Position
+                            return { Instance = best, Position = pos, Material = best.Material, Distance = bestDist },
+                                best.CFrame:ToObjectSpace(CFrame.new(pos))
+                        end
                     end
                 end
             end
@@ -205,7 +192,6 @@ local function adoptGrabModel(c)
     lastGrabbedPart = nil
     c.Destroying:Connect(function()
         grabModel = nil
-        -- released (not thrown): feed the tornado
         task.delay(0.15, function()
             local c2 = getgenv().DimensionThrow
             if c2.Tornado and lastGrabbedPart and lastGrabbedPart.Parent
@@ -332,7 +318,7 @@ gui.ResetOnSpawn = false
 gui.Parent = parent
 
 local main = Instance.new("Frame")
-main.Size = UDim2.new(0, 260, 0, 615)
+main.Size = UDim2.new(0, 260, 0, 655)
 main.Position = UDim2.new(0, 40, 0, 40)
 main.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
 main.BorderSizePixel = 0
@@ -514,15 +500,16 @@ end
 addSlider(40,  "Throw Power", 100, 5000, cfg.Power, function(v) cfg.Power = v end)
 addSlider(90,  "Up Boost", 0, 1000, cfg.Up, function(v) cfg.Up = v end)
 addSlider(140, "Line Scroll Step", 1, 20, cfg.ScrollStep, function(v) cfg.ScrollStep = v end)
-addSlider(140 + 50, "Tornado Radius", 10, 150, cfg.TornadoRadius, function(v) cfg.TornadoRadius = v end)
+addSlider(190, "Tornado Radius", 10, 150, cfg.TornadoRadius, function(v) cfg.TornadoRadius = v end)
 addSlider(240, "Tornado Spin Speed", 1, 10, cfg.SpinSpeed, function(v) cfg.SpinSpeed = v end)
-addSlider(290, "Assist Distance", 5, 100, cfg.AssistDistance, function(v) cfg.AssistDistance = v end)
-addSlider(290 + 50, "Assist FOV (pixels)", 20, 500, cfg.AssistFOV, function(v) cfg.AssistFOV = v end)
-addToggle(390, "Throw Amplification", "Enabled")
-addToggle(390 + 37, "Unlimited Grab Line", "InfiniteLine")
-addToggle(464, "Anti-Grab (auto-struggle)", "AntiGrab")
-addToggle(464 + 37, "Grab Assist (nearest to cursor)", "GrabAssist")
-addToggle(538, "Object Tornado (grab & release)", "Tornado")
+addSlider(290, "Tornado Max Parts", 100, 1000, cfg.TornadoMaxParts, function(v) cfg.TornadoMaxParts = v end)
+addSlider(340, "Assist Distance", 5, 100, cfg.AssistDistance, function(v) cfg.AssistDistance = v end)
+addSlider(390, "Assist FOV (pixels)", 20, 500, cfg.AssistFOV, function(v) cfg.AssistFOV = v end)
+addToggle(390 + 50, "Throw Amplification", "Enabled")
+addToggle(477, "Unlimited Grab Line", "InfiniteLine")
+addToggle(514, "Anti-Grab (auto-struggle)", "AntiGrab")
+addToggle(501 + 37, "Grab Assist (nearest to cursor)", "GrabAssist")
+addToggle(575, "Object Tornado (grab & release)", "Tornado")
 
 local hint = Instance.new("TextLabel")
 hint.Size = UDim2.new(1, -16, 0, 36)
@@ -540,4 +527,4 @@ table.insert(conns, UserInputService.InputBegan:Connect(function(input)
     end
 end))
 
-print("[DimensionThrow v6] loaded — grab assist + auto-struggle + grab-feed tornado")
+print("[DimensionThrow v6.1] loaded — tornado cap raised to " .. tostring(cfg.TornadoMaxParts))
